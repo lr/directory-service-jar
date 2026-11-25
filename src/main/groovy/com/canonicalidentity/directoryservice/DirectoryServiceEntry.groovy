@@ -24,6 +24,7 @@ package com.canonicalidentity.directoryservice
 
 import com.unboundid.ldap.sdk.Entry
 import com.unboundid.ldap.sdk.Modification
+import com.unboundid.ldap.sdk.RDN
 import com.unboundid.ldap.sdk.ReadOnlyEntry
 import com.unboundid.ldap.sdk.SearchResultEntry
 
@@ -91,6 +92,16 @@ class DirectoryServiceEntry implements Serializable {
      * Gets reset by discard() and cleanupAfterSave().
      */
     private List<Modification> modifications = []
+
+    /**
+     * Whether this entry has yet to be added to the directory: true for an
+     * entry built by one of the constructors meant for creating entries, and
+     * for an entry that has just been deleted. {@code DirectoryService.save()}
+     * adds a new entry instead of modifying it.
+     *
+     * Gets reset by cleanupAfterSave().
+     */
+    private boolean newEntry = false
 
     /**
      * Constructs a new DirectoryServiceEntry object by passing in
@@ -185,6 +196,7 @@ class DirectoryServiceEntry implements Serializable {
         this.searchResultEntry = new ReadOnlyEntry(entry)
         this.entry             = entry.duplicate()
         this.baseDN            = ditMap.key
+        this.newEntry          = true
     }
 
     /**
@@ -251,6 +263,7 @@ class DirectoryServiceEntry implements Serializable {
         this.searchResultEntry = new ReadOnlyEntry(entry.duplicate())
         this.entry             = entry.duplicate()
         this.baseDN            = parentDN
+        this.newEntry          = true
     }
 
     /**
@@ -283,6 +296,7 @@ class DirectoryServiceEntry implements Serializable {
         this.searchResultEntry = new ReadOnlyEntry(entry.duplicate())
         this.entry             = entry.duplicate()
         this.baseDN            = parentDN
+        this.newEntry          = true
     }
 
     /**
@@ -413,12 +427,60 @@ class DirectoryServiceEntry implements Serializable {
         mods = [:]
         errors = [:]
         modifications = []
+        newEntry = false
         // ReadOnlyEntry(Entry) wraps the entry it is given, sharing its
         // attributes, so it must wrap a copy: otherwise every later change to
         // entry would also change searchResultEntry, the diff would come out
         // empty, and the next save would silently do nothing.
         searchResultEntry =
             new ReadOnlyEntry(entry.duplicate())
+    }
+
+    /**
+     * Whether this entry has yet to be added to the directory, either because
+     * it was built to be created, or because it has just been deleted.
+     * {@code DirectoryService.save()} adds a new entry instead of modifying it,
+     * so saving a deleted entry adds it back.
+     *
+     * @return {@code true} if the entry is not in the directory.
+     */
+    boolean isNew() {
+        return newEntry
+    }
+
+    /**
+     * Called by {@code DirectoryService.delete()} once the entry has been
+     * deleted from the directory. The object keeps its attributes, and is now
+     * new, so saving it again would add it back.
+     */
+    void markDeleted() {
+        newEntry = true
+    }
+
+    /**
+     * Called by {@code DirectoryService.rename()} and {@code move()} once the
+     * directory has renamed or moved the entry. Updates the DN and the RDN
+     * attribute values the way the directory did (the old RDN values are
+     * removed and the new ones added), and the base DN the entry now belongs
+     * to, so the object matches the directory.
+     *
+     * @param newDN     The entry's new DN.
+     * @param oldRDN    The RDN before the change.
+     * @param newRDN    The RDN after the change.
+     * @param newBaseDN The dit base DN the entry is now under.
+     */
+    void renamed(String newDN, RDN oldRDN, RDN newRDN, String newBaseDN) {
+        entry.setDN(newDN)
+        if (!oldRDN.equals(newRDN)) {
+            oldRDN.getAttributeNames().eachWithIndex { String name, int i ->
+                entry.removeAttributeValue(name, oldRDN.getAttributeValues()[i])
+            }
+            newRDN.getAttributeNames().eachWithIndex { String name, int i ->
+                entry.addAttribute(name, newRDN.getAttributeValues()[i])
+            }
+        }
+        baseDN = newBaseDN
+        cleanupAfterSave()
     }
 
     /**

@@ -4,6 +4,8 @@ import com.canonicalidentity.directoryservice.listener.InMemoryDirectoryServer
 import com.unboundid.ldap.sdk.Entry
 import groovy.test.GroovyTestCase
 
+import java.time.Instant
+
 /**
  * See the API for {@link grails.test.mixin.services.ServiceUnitTestMixin} for usage instructions
  */
@@ -48,8 +50,9 @@ class DirectoryServiceEntryTests extends GroovyTestCase {
      */
     void testUnboundIDEntry() {
         assertEquals dse.entry.getDN(), 'uid=6,ou=people,dc=someu,dc=edu'
-        assertEquals dse.entry.getAttributeValueAsDate('someuEduEmpExpDate').toString(),
-                'Fri Dec 31 18:59:59 EST 9999'
+        // Compared as an instant: Date.toString() depends on the JVM's time zone.
+        assertEquals Date.from(Instant.parse('9999-12-31T23:59:59Z')),
+                dse.entry.getAttributeValueAsDate('someuEduEmpExpDate')
     }
 
     /**
@@ -95,8 +98,8 @@ class DirectoryServiceEntryTests extends GroovyTestCase {
      * Test attribute as Date.
      */
     void testAttributeAsDate() {
-        assertEquals dse.someuEduEmpExpDateAsDate().toString(),
-                'Fri Dec 31 18:59:59 EST 9999'
+        assertEquals Date.from(Instant.parse('9999-12-31T23:59:59Z')),
+                dse.someuEduEmpExpDateAsDate()
     }
 
     /**

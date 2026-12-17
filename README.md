@@ -46,11 +46,12 @@ directoryservice.sources = [
     'source name':[
         address: String // Single address, multiple separated by a ",".
         port: String, // Single port, or multiple separated by a ",". Must match 'address' number.
-        useSSL: boolean,
-        trustSSLCert: boolean,
-        followReferrals: boolean,
+        useSSL: boolean, // Optional, default false
+        trustSSLCert: boolean, // Optional, default false
+        followReferrals: boolean, // Optional, default true
         bindDN: String,
         bindPassword: String,
+        kerberos: Map, // Optional: bind with Kerberos instead of bindDN (see below)
         useConnectionPool: boolean, // Optional
         initialConnections: integer, // Optional
         maxConnections: integer // Optional
@@ -85,6 +86,46 @@ directoryservice.sources = [
 ```
 
 Since this is a `.groovy` file, you can replace any of the above values with references to your config system, or even `System.getenv(...)`
+
+#### Kerberos
+
+A source with a `kerberos` map binds with Kerberos (SASL GSSAPI) instead of a `bindDN`. By default the session is also encrypted by Kerberos (QoP `auth-conf`), so it is protected even on port 389 without SSL, and needs no certificates:
+
+```groovy
+directoryservice.sources = [
+    'ad':[
+        address: 'dc1.corp.example.com,dc2.corp.example.com',
+        port: '389,389',
+        useSSL: false,
+        useConnectionPool: true,
+        initialConnections: 2,
+        maxConnections: 10,
+        kerberos: [
+            principal: 'svc-idms@CORP.EXAMPLE.COM',
+            keytab: '/etc/idms/svc-idms.keytab',
+            krb5Conf: '/etc/idms/krb5.conf'  // Optional; applies to the whole JVM
+        ]
+    ]
+]
+```
+
+| Setting | Meaning |
+|---|---|
+| `principal` | Who to bind as, e.g. `svc-idms@CORP.EXAMPLE.COM`. Required. |
+| `keytab` | Path to a keytab holding the principal's key. The usual choice for a service. |
+| `password` | The principal's password, instead of a keytab. |
+| `useTicketCache`, `ticketCache` | Use a ticket from `kinit` (optionally from the cache at `ticketCache`). Off unless set, so a server process never picks up whoever last ran `kinit`. |
+| `qop` | The protection the session may use: a list, or a comma-separated string, of `auth-conf` (encrypted), `auth-int` (signed) and `auth` (authentication only). Default `auth-conf`. Without `auth-conf` and without SSL, a warning is logged, as the traffic is not encrypted. |
+| `serverName` | The server to ask for a ticket for, when it is not the address connected to, e.g. through a tunnel or by IP address. The ticket is for `ldap/<serverName>`. |
+| `servicePrincipalProtocol` | The service part of that principal. Default `ldap`. |
+| `debug` | `true` prints the Kerberos exchange to standard out. |
+| `krb5Conf` | Path to the krb5.conf to use (see below). |
+
+The realm and the KDCs come from krb5.conf. Java reads it once for the whole JVM, from the `java.security.krb5.conf` system property (or its platform default), so `krb5Conf` sets that property when the DirectoryService is created. Several Kerberos sources may each set it, but they must name the same file, or the DirectoryService fails to start: one krb5.conf can describe several realms, and Java can only use one. Name the principal with its realm.
+
+A pooled source binds each new connection with Kerberos, and rebinds the same way when a connection is reestablished. If a source has both `kerberos` and a `bindDN`, it uses Kerberos and logs a warning.
+
+To reach a directory through a tunnel, such as SSM port forwarding to AWS Managed Microsoft AD, point `address` and `port` at the local end, set `serverName` to the domain controller's real name, and in krb5.conf set the realm's `kdc` to the forwarded KDC port and `udp_preference_limit = 1`, since tunnels forward TCP only.
 
 You will see how these sources are referenced in the DIT Map, below.
 

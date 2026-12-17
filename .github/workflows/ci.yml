@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  # No branch filter, so stacked PRs (whose base is not main) run too.
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+      # Caches Gradle's downloads and checks the wrapper jar is genuine.
+      - uses: gradle/actions/setup-gradle@v6
+      # The tests start their own in-memory LDAP server; nothing else is needed.
+      - run: ./gradlew test
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: test-reports
+          path: build/reports/tests/test

@@ -494,6 +494,19 @@ class DirectoryService {
     }
 
     /**
+     * Another name for {@link #save(DirectoryServiceEntry, Map)}, kept for
+     * existing code. Like it, this adds an entry that is new.
+     *
+     * @param entry         The DirectoryServiceEntry to save.
+     * @return {@code true} on success, {@code false} otherwise.
+     * @deprecated Use {@link #save(DirectoryServiceEntry, Map)}.
+     */
+    @Deprecated
+    def modify(DirectoryServiceEntry entry) {
+        return save(entry)
+    }
+
+    /**
      * Saves the passed in DirectoryServiceEntry to the directory that
      * is associated with the entry's DN. This could get tricky if you have
      * objects from competing directories that might have the same parent DN

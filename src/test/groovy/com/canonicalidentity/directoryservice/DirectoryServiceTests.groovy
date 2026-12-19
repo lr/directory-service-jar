@@ -665,6 +665,18 @@ class DirectoryServiceTests extends GroovyTestCase {
     }
 
     /**
+     * modify() is deprecated, but existing code still calls it.
+     */
+    void testModifyIsAnotherNameForSave() {
+        def person = directoryService.getPerson('2')
+        assertFalse directoryService.modify(person)
+        person.sn = 'Evans-Peters'
+        assertTrue directoryService.modify(person)
+        assertFalse person.isDirty()
+        assertEquals 'Evans-Peters', directoryService.getPerson('2').sn
+    }
+
+    /**
      * Test save() with no mods. Should not throw an exception.
      */
     void testSaveWithNoMods() {

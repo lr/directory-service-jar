@@ -343,9 +343,17 @@ def person = directoryService.findPersonWhere(uid: '12345')
 directoryService.delete(person, [reason: 'Duplicate record'])
 ```
 
-`delete()` returns `true` on success, or `false` with the reason in `entry.errors['delete']`. It deletes one entry, and does not send the tree delete control (`1.2.840.113556.1.4.805`), so the directory refuses an entry that has entries below it. To delete a whole tree, send a `DeleteRequest` with UnboundID's `SubtreeDeleteRequestControl` over `connection()`; that writes no change records. Deleting a group records a change for each of its members, so a person who lost access when a group was deleted can find out why.
+`delete()` returns `true` on success, or `false` with the reason in `entry.errors['delete']`. Deleting a group records a change for each of its members, so a person who lost access when a group was deleted can find out why.
 
-Afterwards the object keeps its attributes and is new again, so `save()` adds it back. This needs only the attributes a client may write: an entry read with operational attributes (`'+'`) may be refused unless you remove them first.
+The directory refuses to delete an entry that has entries below it. To delete them all, pass `true` as the third argument, `deleteTree`, which defaults to `false`:
+
+```groovy
+directoryService.delete(orgUnit, [:], true)
+```
+
+This sends the tree delete control (`1.2.840.113556.1.4.805`), which the directory has to support and the bind user has to be allowed to use. **A tree delete writes no change records,** not even for the entry you passed in, and it doesn't use `changeInfo`. If you need the records, delete the entries one at a time, from the bottom up.
+
+Afterwards the object keeps its attributes and is new again, so `save()` adds it back (only the object itself: after a tree delete, what was below it is gone). This needs only the attributes a client may write: an entry read with operational attributes (`'+'`) may be refused unless you remove them first.
 
 ### Rename and Move
 

@@ -3,7 +3,10 @@ package com.canonicalidentity.directoryservice
 import groovy.test.GroovyTestCase
 
 import com.canonicalidentity.directoryservice.listener.InMemoryDirectoryServer
+import com.unboundid.ldap.sdk.Attribute
+import com.unboundid.ldap.sdk.Entry
 import com.unboundid.ldap.sdk.Filter as LDAPFilter
+import com.unboundid.ldap.sdk.SearchScope
 
 class DirectoryServiceTests extends GroovyTestCase {
 
@@ -1227,6 +1230,45 @@ class DirectoryServiceTests extends GroovyTestCase {
         assertEquals 'Duplicate record', records[0].ciModifyReason
         def ldif = new String(records[0].entry.getAttributeValueBytes('ciChanges'), 'UTF-8')
         assertTrue ldif.contains('changetype: delete')
+    }
+
+    /**
+     * An entry with entries below it is only deleted when asked for with
+     * deleteTree, and the entries next to it are left alone.
+     */
+    void testDeleteTree() {
+        String treeDN  = "ou=temps,${peopleBaseDN}"
+        String belowDN = "ou=summer,${treeDN}"
+        String lowestDN = "ou=june,${belowDN}"
+        def conn = directoryService.connection(peopleBaseDN)
+        try {
+            [temps: treeDN, summer: belowDN, june: lowestDN].each { ou, dn ->
+                conn.add(new Entry(dn, new Attribute('objectClass', 'top', 'organizationalUnit'),
+                    new Attribute('ou', ou)))
+            }
+            def count = { conn.search(peopleBaseDN, SearchScope.SUB, '(objectClass=*)').entryCount }
+            int before = count()
+            def tree = new DirectoryServiceEntry(conn.getEntry(treeDN), peopleBaseDN)
+
+            assertFalse directoryService.delete(tree)
+            assertNotNull tree.errors['delete']
+            assertFalse tree.isNew()
+            assertFalse directoryService.delete(tree, [:], false)
+            assertEquals before, count()
+
+            assertTrue directoryService.delete(tree, [reason: 'Season over'], true)
+            assertTrue tree.isNew()
+            [treeDN, belowDN, lowestDN].each { assertNull conn.getEntry(it) }
+            assertEquals before - 3, count()
+
+            // No change records, for it or for anything below it.
+            [treeDN, belowDN, lowestDN].each {
+                assertEquals 0, directoryService.changesFor(it).size()
+            }
+        }
+        finally {
+            conn.close()
+        }
     }
 
     /**

@@ -191,6 +191,18 @@ class DirectoryServiceEntryTests extends GroovyTestCase {
     }
     
     /**
+     * Values with ${...} in them work like any other text.
+     */
+    void testSetGStrings() {
+        String name = 'some.mail'
+        dse.mail = "${name}@someu.edu"
+        assertEquals 'some.mail@someu.edu', dse.mail
+        dse.mail = ["${name}@someu.edu", 'b@someu.edu']
+        assertEquals(['some.mail@someu.edu', 'b@someu.edu'], dse.mailValues() as List)
+        assertTrue dse.isDirty()
+    }
+
+    /**
      * Test replace instead of delete/add.
      */
     void testReplaceInsteadOfDeleteAdd() {

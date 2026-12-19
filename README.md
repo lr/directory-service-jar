@@ -8,7 +8,7 @@ DirectoryService is a Groovy-based library that allows you to interact with a v3
 
 Requires Java 21 or later. DirectoryService is built with Groovy 6 and the UnboundID LDAP SDK 7.
 
-As of version `0.14.0`, you need to download and build the jar yourself. After cloning this repo, run the following (the Gradle wrapper downloads the right Gradle version for you):
+As of version `0.14.1`, you need to download and build the jar yourself. After cloning this repo, run the following (the Gradle wrapper downloads the right Gradle version for you):
 
     ./gradlew jar
 
@@ -19,7 +19,7 @@ In the `dependencies` section of a Gradle project's build.gradle, add the follow
 ```groovy
 implementation 'org.apache.groovy:groovy:6.0.0'
 implementation 'com.unboundid:unboundid-ldapsdk:7.0.6'
-implementation files('<path to>/directory-service-jar-0.14.0.jar')
+implementation files('<path to>/directory-service-jar-0.14.1.jar')
 ```
 
 To run the tests:
@@ -210,9 +210,7 @@ DirectoryService directoryService
 
 ### Search (Find)
 
-As of this version, DirectoryService only supports searching LDAP. Add, update, and delete will be added in forthcoming releases.
-
-Also, unlike GORM, DirectoryService currently only supports `find<singular|plural>Where` methods, not the more sophisticated `<Object>.findBySomeattributeAndAnotherattribute` methods.
+Unlike GORM, DirectoryService currently only supports `find<singular|plural>Where` methods, not the more sophisticated `<Object>.findBySomeattributeAndAnotherattribute` methods.
 
 At this point you will see why we use a singular and plural name for each branch defined in `directoryService.dit`.
 

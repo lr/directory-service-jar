@@ -946,6 +946,17 @@ class DirectoryServiceTests extends GroovyTestCase {
     }
 
     /**
+     * Finders take values with ${...} in them too.
+     */
+    void testFindersTakeGStrings() {
+        int id = 2
+        String dn = directoryService.getPerson('2').dn
+        assertEquals dn, directoryService.findPersonWhere(uid: "${id}").dn
+        assertEquals dn, directoryService.findPersonWhere("(uid=${id})").dn
+        assertEquals dn, directoryService.getPerson("${id}").dn
+    }
+
+    /**
      * Recording is best-effort: if the change record cannot be written, the
      * save itself still succeeds.
      */

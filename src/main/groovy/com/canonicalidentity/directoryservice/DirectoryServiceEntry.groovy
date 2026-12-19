@@ -180,14 +180,14 @@ class DirectoryServiceEntry implements Serializable {
             throw new Exception(msg)
         }
 
-        def rdnAttr = attrs[values.rdnAttribute]
+        def rdnAttr = plain(attrs[values.rdnAttribute])
         if (rdnAttr.getClass() != java.lang.String) {
             rdnAttr = rdnAttr[0]
         }
         def dn      = "${values.rdnAttribute}=${rdnAttr}," + ditMap.key
         def entry   = new Entry(dn)
         attrs.each {key, value ->
-            entry.addAttribute(key, value)
+            entry.addAttribute(key as String, plain(value))
         }
         if (!entry.getAttributeValue('objectClass')) {
             entry.addAttribute('objectClass', values.objectClass)
@@ -323,13 +323,29 @@ class DirectoryServiceEntry implements Serializable {
     }
 
     /**
+     * Turns text with a {@code ${...}} in it into a String, on its own or in a
+     * collection. Groovy makes such text a GString, which looks enough like a
+     * list that its first letter would be taken for its first value.
+     */
+    private static def plain(value) {
+        if (value instanceof GString) {
+            return value.toString()
+        }
+        if (value instanceof Collection && value.any { it instanceof GString }) {
+            return value.collect { plain(it) }
+        }
+        return value
+    }
+
+    /**
      * This propertyMissing gets invoked when a value is supplied with the
      * property name, so we override it so that we can set values in the
      * entry object. We also set the mods map, and update the modifications
      * List.
      */
-    def propertyMissing(String name, value) {
+    def propertyMissing(String name, newValue) {
         if (entry) {
+            def value = plain(newValue)
             mods[name] = value
             if (value) {
                 if (value instanceof String || value instanceof String[]) {

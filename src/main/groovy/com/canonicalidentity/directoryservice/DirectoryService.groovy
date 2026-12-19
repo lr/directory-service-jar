@@ -275,6 +275,10 @@ class DirectoryService {
      */
     def methodMissing(String name, args) {
         if (args) {
+            // Text with a ${...} in it is a GString, which the checks below would miss.
+            if (args[0] instanceof GString) {
+                args[0] = args[0].toString()
+            }
             def method
 
             if (name.matches(/^get(\w+)$/) && args[0] instanceof String) {

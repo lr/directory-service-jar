@@ -62,6 +62,20 @@ class DirectoryServiceEntryEntryTests extends GroovyTestCase {
         assertEquals testUser.cn, 'test user'
     }
 
+    /**
+     * Values with ${...} in them are GStrings, not Strings, and have to work the
+     * same. The name used to be cut to its first letter.
+     */
+    void testNewEntryFromMapWithGStrings() {
+        String id = '12345'
+        def entry = new DirectoryServiceEntry([uid: "new.${id}", cn: ["Ana ${id}", 'Ana'], sn: "Nguyen ${id}"],
+            'person', directoryService)
+        assertEquals "uid=new.12345,${entry.baseDN}".toString(), entry.dn
+        assertEquals 'new.12345', entry.uid
+        assertEquals(['Ana 12345', 'Ana'], entry.cnValues() as List)
+        assertEquals 'Nguyen 12345', entry.sn
+    }
+
     void testNewEntryFailsWhenDitItemDoesNotExist() {
         try {
             def entry = new DirectoryServiceEntry([:], 'doesnotexist', directoryService)

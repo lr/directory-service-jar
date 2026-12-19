@@ -210,9 +210,7 @@ DirectoryService directoryService
 
 ### Search (Find)
 
-As of this version, DirectoryService only supports searching LDAP. Add, update, and delete will be added in forthcoming releases.
-
-Also, unlike GORM, DirectoryService currently only supports `find<singular|plural>Where` methods, not the more sophisticated `<Object>.findBySomeattributeAndAnotherattribute` methods.
+Unlike GORM, DirectoryService currently only supports `find<singular|plural>Where` methods, not the more sophisticated `<Object>.findBySomeattributeAndAnotherattribute` methods.
 
 At this point you will see why we use a singular and plural name for each branch defined in `directoryService.dit`.
 

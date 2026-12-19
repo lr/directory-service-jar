@@ -343,7 +343,7 @@ def person = directoryService.findPersonWhere(uid: '12345')
 directoryService.delete(person, [reason: 'Duplicate record'])
 ```
 
-`delete()` returns `true` on success, or `false` with the reason in `entry.errors['delete']`. As in any LDAP directory, only a leaf can be deleted: an entry with entries below it is refused. Deleting a group records a change for each of its members, so a person who lost access when a group was deleted can find out why.
+`delete()` returns `true` on success, or `false` with the reason in `entry.errors['delete']`. It deletes one entry, and does not send the tree delete control (`1.2.840.113556.1.4.805`), so the directory refuses an entry that has entries below it. To delete a whole tree, send a `DeleteRequest` with UnboundID's `SubtreeDeleteRequestControl` over `connection()`; that writes no change records. Deleting a group records a change for each of its members, so a person who lost access when a group was deleted can find out why.
 
 Afterwards the object keeps its attributes and is new again, so `save()` adds it back. This needs only the attributes a client may write: an entry read with operational attributes (`'+'`) may be refused unless you remove them first.
 

@@ -574,8 +574,9 @@ class DirectoryService {
     }
 
     /**
-     * Deletes the passed in entry from the directory. The entry must be a
-     * leaf: directories refuse to delete an entry that has entries below it.
+     * Deletes the passed in entry from the directory. This deletes one entry:
+     * it does not send the tree delete control (1.2.840.113556.1.4.805), so the
+     * directory refuses an entry that has entries below it.
      *
      * Afterwards the object keeps its attributes and is new again
      * ({@code entry.isNew()}), so saving it would add it back.

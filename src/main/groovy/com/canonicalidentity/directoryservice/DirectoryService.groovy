@@ -54,7 +54,11 @@ import com.unboundid.ldap.sdk.SimpleBindRequest
 import com.unboundid.ldap.sdk.controls.ServerSideSortRequestControl
 import com.unboundid.ldap.sdk.controls.SimplePagedResultsControl
 import com.unboundid.ldap.sdk.controls.SortKey
+import com.unboundid.ldif.LDIFAddChangeRecord
+import com.unboundid.ldif.LDIFChangeRecord
+import com.unboundid.ldif.LDIFDeleteChangeRecord
 import com.unboundid.ldif.LDIFModifyChangeRecord
+import com.unboundid.ldif.LDIFModifyDNChangeRecord
 import com.unboundid.util.StaticUtils
 import com.unboundid.util.ssl.SSLUtil
 import com.unboundid.util.ssl.TrustAllTrustManager
@@ -490,16 +494,17 @@ class DirectoryService {
     }
 
     /**
-     * Saves the passed in DirectoryServiceEntry to the directory that is
-     * associated with the entry's DN.
+     * Saves the passed in DirectoryServiceEntry, under the name LDAP gives the
+     * operation. The same as {@link #save(DirectoryServiceEntry, Map)}, so this
+     * too adds an entry that is new.
      *
-     * @see The {@code save(DirectoryServiceEntry entry)} method.
-     * 
      * @param entry         The DirectoryServiceEntry to save.
+     * @param changeInfo    Optional details for the change record, as for
+     *                      {@code save()}.
      * @return {@code true} on success, {@code false} otherwise.
      */
-    def modify(DirectoryServiceEntry entry) {
-        return save(entry)
+    def modify(DirectoryServiceEntry entry, Map changeInfo=[:]) {
+        return save(entry, changeInfo)
     }
 
     /**
@@ -509,49 +514,266 @@ class DirectoryService {
      * of the passed in object. But for now, this is the only way I know how to
      * do this.
      *
+     * A new entry ({@code entry.isNew()}), such as one built with one of the
+     * DirectoryServiceEntry constructors meant for creating entries, is added
+     * to the directory with all of its attributes. Any other entry is modified
+     * with just the changes made to it since it was read or last saved.
+     *
      * If the entry's source has {@code trackChanges: true}, a successful save
-     * also writes a change record describing it. See
+     * also writes a change record describing it: an {@code add} or a
+     * {@code modify}. See
      * {@link #recordChange(String, String, List, DirectoryServiceEntry, Map)}.
      *
      * @param entry         The DirectoryServiceEntry to save.
      * @param changeInfo    Optional details for the change record:
      *                      {@code reason} (why the change was made) and
-     *                      {@code modifier} (who or what made it).
-     * @return {@code true} on success, {@code false} otherwise.
+     *                      {@code modifier} (who or what made it). Or
+     *                      {@code skipChangeRecord: true} to write no change
+     *                      record for this change, whatever the config says.
+     * @return {@code true} on success, {@code false} otherwise, in which case
+     * {@code entry.errors['save']} says why.
      */
     def save(DirectoryServiceEntry entry, Map changeInfo=[:]) {
+        if (entry?.isNew()) {
+            return addEntry(entry, changeInfo)
+        }
         String dn = entry?.entry?.getDN()
         // Captured before cleanupAfterSave() replaces it, for the change record.
         List<Modification> applied = entry?.modifications
-        boolean saved = withConnection(entry?.baseDN) { conn ->
-            if (!conn) {
-                def reason =
-                    "Could not save/modify because a connection to the directory server could not be established. "
-                entry.errors['save'] = reason
-                log.info reason
-                return false
-            }
-            if (!applied) {
-                entry.cleanupAfterSave()
-                log.info "There were no modifications in ${entry.dn}, so no reason to save."
-                return false
-            }
-            try {
-                conn.modify(dn, applied)
-                entry.cleanupAfterSave()
-                return true
-            }
-            catch (LDAPException e) {
-                log.log(Level.SEVERE, "Could not save/modify ${dn}: $e.message", e)
-                entry.errors['save'] = e.getMessage()
-                return false
-            }
+        if (!applied) {
+            entry?.cleanupAfterSave()
+            log.info "There were no modifications in ${entry?.dn}, so no reason to save."
+            return false
         }
-        // Recorded after the connection is released.
+        boolean saved = writeEntry(entry, 'save') { conn ->
+            conn.modify(dn, applied)
+        }
         if (saved) {
+            entry.cleanupAfterSave()
+            // Recorded after the connection is released.
             recordChange('modify', dn, applied, entry, changeInfo)
         }
         return saved
+    }
+
+    /**
+     * Adds a new entry to the directory, with all of its attributes, and
+     * records the add. Called by save() for an entry that {@code isNew()}.
+     */
+    private boolean addEntry(DirectoryServiceEntry entry, Map changeInfo) {
+        Entry toAdd = entry.entry.duplicate()
+        boolean added = writeEntry(entry, 'save') { conn ->
+            conn.add(toAdd)
+        }
+        if (added) {
+            entry.cleanupAfterSave()
+            writeChangeRecord('add', toAdd.getDN(), new LDIFAddChangeRecord(toAdd),
+                attributeValues(toAdd), [], entry, changeInfo)
+        }
+        return added
+    }
+
+    /**
+     * Deletes the passed in entry from the directory. This deletes one entry:
+     * it does not send the tree delete control (1.2.840.113556.1.4.805), so the
+     * directory refuses an entry that has entries below it.
+     *
+     * Afterwards the object keeps its attributes and is new again
+     * ({@code entry.isNew()}), so saving it would add it back.
+     *
+     * If the entry's source has {@code trackChanges: true}, a successful delete
+     * also writes a {@code delete} change record. Its subjects include the
+     * values of the entry's subject attributes, so deleting a group records a
+     * change for each of its members.
+     *
+     * @param entry         The DirectoryServiceEntry to delete.
+     * @param changeInfo    Optional {@code reason} and {@code modifier} for the
+     *                      change record, or {@code skipChangeRecord: true}
+     *                      to write none.
+     * @return {@code true} on success, {@code false} otherwise, in which case
+     * {@code entry.errors['delete']} says why.
+     */
+    boolean delete(DirectoryServiceEntry entry, Map changeInfo=[:]) {
+        if (!entry) {
+            return false
+        }
+        if (entry.isNew()) {
+            entry.errors['delete'] = "${entry.dn} is not in the directory, so it cannot be deleted.".toString()
+            return false
+        }
+        String dn = entry.dn
+        // What was in the directory, not any unsaved changes to the object.
+        Entry deletedEntry = entry.searchResultEntry.duplicate()
+        boolean deleted = writeEntry(entry, 'delete') { conn ->
+            conn.delete(dn)
+        }
+        if (deleted) {
+            entry.markDeleted()
+            writeChangeRecord('delete', dn, new LDIFDeleteChangeRecord(dn),
+                attributeValues(deletedEntry), [], entry, changeInfo)
+        }
+        return deleted
+    }
+
+    /**
+     * Renames the passed in entry, giving it a new RDN under the same parent,
+     * e.g. {@code rename(person, 'uid=jdoe2')}. As with any LDAP rename, the
+     * old RDN value is removed from the entry and the new one added.
+     *
+     * The entry must have no unsaved changes: save or discard them first.
+     *
+     * If the entry's source has {@code trackChanges: true}, a successful rename
+     * also writes a {@code modrdn} change record whose target is the old DN
+     * and whose subjects include the new DN, so the history can be followed
+     * across the rename.
+     *
+     * @param entry         The DirectoryServiceEntry to rename.
+     * @param newRDN        The new RDN, such as {@code 'uid=jdoe2'}.
+     * @param changeInfo    Optional {@code reason} and {@code modifier} for the
+     *                      change record, or {@code skipChangeRecord: true}
+     *                      to write none.
+     * @return {@code true} on success, {@code false} otherwise, in which case
+     * {@code entry.errors['rename']} says why.
+     */
+    boolean rename(DirectoryServiceEntry entry, String newRDN, Map changeInfo=[:]) {
+        return modifyDN(entry, 'rename', newRDN, null, changeInfo)
+    }
+
+    /**
+     * Moves the passed in entry, keeping its RDN, to a new parent, e.g.
+     * {@code move(person, 'ou=former,dc=someu,dc=edu')}. The new parent must
+     * be a dit base DN, or below one, whose source is the same as the entry's:
+     * an entry cannot be moved from one directory server to another.
+     *
+     * The entry must have no unsaved changes: save or discard them first.
+     *
+     * If the entry's source has {@code trackChanges: true}, a successful move
+     * also writes a {@code modrdn} change record whose target is the old DN
+     * and whose subjects include the new DN.
+     *
+     * @param entry         The DirectoryServiceEntry to move.
+     * @param newParentDN   The DN of the entry's new parent.
+     * @param changeInfo    Optional {@code reason} and {@code modifier} for the
+     *                      change record, or {@code skipChangeRecord: true}
+     *                      to write none.
+     * @return {@code true} on success, {@code false} otherwise, in which case
+     * {@code entry.errors['move']} says why.
+     */
+    boolean move(DirectoryServiceEntry entry, String newParentDN, Map changeInfo=[:]) {
+        return modifyDN(entry, 'move', null, newParentDN, changeInfo)
+    }
+
+    /**
+     * Renames and/or moves an entry with an LDAP modify DN operation. See
+     * rename() and move().
+     */
+    private boolean modifyDN(DirectoryServiceEntry entry, String operation,
+        String newRDNString, String newParentDN, Map changeInfo) {
+
+        if (!entry) {
+            return false
+        }
+        if (entry.isNew()) {
+            entry.errors[operation] = "${entry.dn} is not in the directory, so it cannot be ${operation}d.".toString()
+            return false
+        }
+        if (entry.isDirty() || entry.modifications) {
+            entry.errors[operation] = "${entry.dn} has unsaved changes; save or discard them before you ${operation} it.".toString()
+            return false
+        }
+
+        DN oldDN
+        RDN newRDN
+        DN parent
+        String newBase = entry.baseDN
+        try {
+            oldDN = new DN(entry.dn as String)
+            newRDN = newRDNString ? new RDN(newRDNString) : oldDN.getRDN()
+            parent = newParentDN ? new DN(newParentDN) : oldDN.getParent()
+        }
+        catch (LDAPException e) {
+            entry.errors[operation] = e.getMessage()
+            return false
+        }
+        if (newParentDN) {
+            newBase = ditBaseFor(parent)
+            if (!newBase) {
+                entry.errors['move'] = "${newParentDN} is not in any dit branch.".toString()
+                return false
+            }
+            String fromSource = sourceNameOrNull(entry.baseDN)
+            String toSource = sourceNameOrNull(newBase)
+            if (fromSource != toSource) {
+                entry.errors['move'] = ("${entry.dn} is in source '${fromSource}' and " +
+                    "${newParentDN} is in source '${toSource}'; an entry can only be " +
+                    "moved within one directory.").toString()
+                return false
+            }
+        }
+
+        DN newDN = new DN(newRDN, parent)
+        if (newDN.equals(oldDN)) {
+            log.info "${entry.dn} already has that DN, so there is nothing to ${operation}."
+            return false
+        }
+
+        boolean done = writeEntry(entry, operation) { conn ->
+            conn.modifyDN(oldDN.toString(), newRDN.toString(), true,
+                newParentDN ? parent.toString() : null)
+        }
+        if (done) {
+            entry.renamed(newDN.toString(), oldDN.getRDN(), newRDN, newBase)
+            writeChangeRecord('modrdn', oldDN.toString(),
+                new LDIFModifyDNChangeRecord(oldDN.toString(), newRDN.toString(), true,
+                    newParentDN ? parent.toString() : null),
+                [], [newDN.toString()], entry, changeInfo)
+        }
+        return done
+    }
+
+    /**
+     * Runs a write against the entry's directory with a connection for its
+     * base DN. On failure it logs, sets {@code entry.errors[operation]}, and
+     * returns false.
+     */
+    private boolean writeEntry(DirectoryServiceEntry entry, String operation,
+        Closure work) {
+        try {
+            return withConnection(entry?.baseDN) { conn ->
+                if (!conn) {
+                    String reason = "Could not ${operation} ${entry?.dn} because a " +
+                        "connection to the directory server could not be established."
+                    entry.errors[operation] = reason
+                    log.info reason
+                    return false
+                }
+                work(conn)
+                return true
+            }
+        }
+        catch (LDAPException e) {
+            log.log(Level.SEVERE, "Could not ${operation} ${entry?.dn}: ${e.message}", e)
+            entry.errors[operation] = e.getMessage()
+            return false
+        }
+    }
+
+    /**
+     * The dit base DN that {@code dn} is, or is below, or null if it is in no
+     * dit branch.
+     */
+    private String ditBaseFor(DN dn) {
+        for (DN d = dn; d != null && !d.isNullDN(); d = d.getParent()) {
+            if (directoryServiceConfig.dit[d.toString()]) {
+                return d.toString()
+            }
+        }
+        return null
+    }
+
+    /** Each attribute of an entry as {@code [name, values]}. */
+    private static List<List> attributeValues(Entry entry) {
+        return entry.getAttributes().collect { [it.getName(), it.getValues() as List] }
     }
 
     /**
@@ -563,6 +785,12 @@ class DirectoryService {
      *
      * Recording is best-effort. Any failure is logged and swallowed, so it
      * never fails the change being recorded.
+     *
+     * A caller can skip the record for one change by passing
+     * {@code skipChangeRecord: true} in {@code changeInfo}, for example when
+     * loading entries whose history starts later. This only ever turns
+     * recording off: it cannot record changes to a source without
+     * {@code trackChanges}.
      *
      * Configuration: a source opts in with {@code trackChanges}, and names the
      * dit item (by its {@code singular} name) where its records go. That dit
@@ -633,6 +861,35 @@ class DirectoryService {
         List<Modification> mods, DirectoryServiceEntry target=null,
         Map changeInfo=[:]) {
 
+        return writeChangeRecord(changeType, targetDN,
+            mods ? new LDIFModifyChangeRecord(targetDN, mods) : null,
+            mods?.collect { [it.attributeName, it.values as List] } ?: [],
+            [], target, changeInfo)
+    }
+
+    /**
+     * Writes a change record. See recordChange() for what it holds.
+     *
+     * @param changeType    add, modify, delete or modrdn.
+     * @param targetDN      The DN of the entry that was changed, as it was.
+     * @param ldif          The change as an LDIF change record, or null.
+     * @param touched       The attributes the change touched, each as
+     *                      {@code [name, values]}; the values of subject
+     *                      attributes become subjects.
+     * @param extraSubjects More subjects, such as the new DN of a renamed entry.
+     * @param target        The changed entry, for its source and id. May be null.
+     * @param changeInfo    Optional {@code reason} and {@code modifier}.
+     * @return {@code true} if a record was written, {@code false} otherwise.
+     */
+    private boolean writeChangeRecord(String changeType, String targetDN,
+        LDIFChangeRecord ldif, List<List> touched, List<String> extraSubjects,
+        DirectoryServiceEntry target, Map changeInfo) {
+
+        // The caller can turn recording off for one change, never on: a
+        // source without trackChanges is never recorded.
+        if (changeInfo?.skipChangeRecord == true) {
+            return false
+        }
         String sourceName = sourceNameOrNull(target?.baseDN ?: targetDN)
         Map changelog = changelogForSource(sourceName)
         if (!changelog || isUnder(targetDN, changelog.base as String)) {
@@ -655,9 +912,9 @@ class DirectoryService {
             record.addAttribute(names.target as String, targetDN)
             record.addAttribute(names.time as String, changeTime(now))
             record.addAttribute(names.type as String, changeType)
-            if (names.changes && mods) {
-                record.addAttribute(names.changes as String, new LDIFModifyChangeRecord(
-                    targetDN, mods).toLDIFString().getBytes('UTF-8'))
+            if (names.changes && ldif) {
+                record.addAttribute(names.changes as String,
+                    ldif.toLDIFString().getBytes('UTF-8'))
             }
 
             String targetId = (names.targetId || names.id) ?
@@ -670,13 +927,14 @@ class DirectoryService {
                 List<String> subjectAttributes = (setting(settings,
                     'subjectAttributes', ['member', 'uniqueMember']) as List)*.toLowerCase()
                 List<String> subjects = [targetDN]
+                subjects.addAll(extraSubjects)
                 if (targetId) {
                     subjects << targetId
                 }
-                mods?.each { Modification mod ->
-                    String name = mod.attributeName.toLowerCase().split(';')[0]
+                touched?.each { List pair ->
+                    String name = (pair[0] as String).toLowerCase().split(';')[0]
                     if (name in subjectAttributes) {
-                        subjects.addAll(mod.values as List)
+                        subjects.addAll(pair[1] as List)
                     }
                 }
                 record.addAttribute(names.subject as String,

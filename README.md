@@ -252,7 +252,7 @@ Attributes in the list that the desired entry lacks (`initials` above) are remov
 
 ### Change Records
 
-Active Directory has no changelog. A source with `trackChanges: true` gets one: every successful `save()` to it also writes a change record entry describing the change. This gives you a searchable history for troubleshooting, such as "why did this person lose access to these groups on 12/15?", without running a separate changelog process.
+Active Directory has no changelog. A source with `trackChanges: true` gets one: every successful `save()`, `delete()`, `rename()` and `move()` on it also writes a change record entry describing the change. This gives you a searchable history for troubleshooting, such as "why did this person lose access to these groups on 12/15?", without running a separate changelog process.
 
 The source names the `dit` item where its records go (by its `singular` name), so the changelog is just another branch of your DIT. That `dit` item also says how records are named (`rdnAttribute`) and shaped (`objectClass`, `changeAttributes`), and how long they are kept:
 
@@ -301,6 +301,12 @@ directoryService.save(group, [reason: 'No longer matches the dynamic rule for so
                               modifier: 'group-sync'])
 ```
 
+To skip the change record for one change, whatever the config says, pass `skipChangeRecord: true`. This works with `save()`, `delete()`, `rename()` and `move()`, and is meant for cases such as loading entries whose history starts later. It only turns recording off: a source without `trackChanges` is never recorded.
+
+```groovy
+directoryService.save(person, [skipChangeRecord: true])
+```
+
 Each record is named `<rdnAttribute>=<time>-<uuid>` and holds the target DN, the time and type of change, the change itself as LDIF (binary), the target's id, the modifier (by default, the bind DN of the changed source) and reason, and every subject: the target's DN and `ciID`, plus each value added to or removed from a subject attribute such as a group's members. So one search finds every change that affected a person, including changes to the groups they were in:
 
 ```groovy
@@ -318,26 +324,40 @@ Recording is best-effort: if a record cannot be written, the failure is logged a
 
 ### Add (Create)
 
-Not implemented yet.
+Build a new entry with one of the `DirectoryServiceEntry` constructors meant for creating entries, then `save()` it. A new entry (`entry.isNew()`) is added to the directory with all of its attributes; after that, it is an ordinary entry, and the next `save()` is a modify.
+
+```groovy
+def person = new DirectoryServiceEntry([
+    uid: '12345', sn: 'Nguyen', givenName: 'Ana', cn: ['Nguyen, Ana', 'Ana Nguyen']
+], 'person', directoryService)
+person.mail = 'ana.nguyen@someu.edu'   // edits before the first save are part of the add
+directoryService.save(person, [reason: 'New hire', modifier: 'hr-sync'])
+```
+
+The constructor builds the DN from the `dit` item's `rdnAttribute` and base DN, and takes `objectClass` from the attributes you pass or, failing that, from the `dit` item. If the server rejects the add (the entry already exists, say), `save()` returns `false`, puts the reason in `entry.errors['save']`, and the entry stays new.
 
 ### Delete
 
-Although not officially implemented, you can do the following to delete an object:
-
-* Call `directoryService.connection(baseDN)?.delete(DN of object to delete)` and pass it the value of one of the base DNs for the `grails.plugins.directoryservice.dit` map.
-
-So, using the `grails.plugins.directoryservice.dit` map above, to delete a person, you would do the following:
-
-`directoryService.connection('ou=people,dc=someu,dc=edu')?.delete('uid=12345,ou=people,dc=someu,dc=edu')`
-
-Or, if you have the object that you want to delete:
-
-```
-def person = directoryService.findPersonWhere(uid:'12345')
-directoryService.connection('ou=people,dc=someu,dc=edu')?.delete(person.dn)
+```groovy
+def person = directoryService.findPersonWhere(uid: '12345')
+directoryService.delete(person, [reason: 'Duplicate record'])
 ```
 
-See the [UnboundID LDAP SDK Java docs](https://www.unboundid.com/products/ldap-sdk/docs/javadoc/index.html) for more info about the capabilities of the SDK.
+`delete()` returns `true` on success, or `false` with the reason in `entry.errors['delete']`. It deletes one entry, and does not send the tree delete control (`1.2.840.113556.1.4.805`), so the directory refuses an entry that has entries below it. To delete a whole tree, send a `DeleteRequest` with UnboundID's `SubtreeDeleteRequestControl` over `connection()`; that writes no change records. Deleting a group records a change for each of its members, so a person who lost access when a group was deleted can find out why.
+
+Afterwards the object keeps its attributes and is new again, so `save()` adds it back. This needs only the attributes a client may write: an entry read with operational attributes (`'+'`) may be refused unless you remove them first.
+
+### Rename and Move
+
+```groovy
+def person = directoryService.findPersonWhere(uid: '12345')
+directoryService.rename(person, 'uid=12346', [reason: 'ID correction'])
+directoryService.move(person, 'ou=former,dc=someu,dc=edu', [reason: 'Terminated'])
+```
+
+`rename()` gives the entry a new RDN under the same parent; as with any LDAP rename, the old RDN value is removed from the entry and the new one added. `move()` keeps the RDN and changes the parent, which must be a `dit` base DN, or below one, in the same source as the entry: an entry cannot be moved from one directory server to another. The object is updated to match, including its base DN after a move, so it can be edited and saved again straight away.
+
+Both refuse an entry with unsaved changes (save or discard them first), and return `false` with the reason in `entry.errors['rename']` or `entry.errors['move']`. The change record's target is the old DN, and its subjects include the new DN, so the entry's history can be followed across the change.
 
 ## License
 

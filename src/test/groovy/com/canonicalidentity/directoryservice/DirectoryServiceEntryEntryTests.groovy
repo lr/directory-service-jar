@@ -294,4 +294,13 @@ class DirectoryServiceEntryEntryTests extends GroovyTestCase {
         assertTrue uid0.modifications.isEmpty()
     }
 
+    /**
+     * Entries built to be created are new; entries read from the directory
+     * are not.
+     */
+    void testIsNew() {
+        assertTrue new DirectoryServiceEntry([uid: 'new.user', sn: 'User', cn: 'New User'],
+            'person', directoryService).isNew()
+        assertFalse directoryService.findPersonWhere(uid: '0').isNew()
+    }
 }

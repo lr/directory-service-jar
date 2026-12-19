@@ -665,6 +665,18 @@ class DirectoryServiceTests extends GroovyTestCase {
     }
 
     /**
+     * modify() is save() under its LDAP name.
+     */
+    void testModifyIsAnotherNameForSave() {
+        def person = directoryService.getPerson('2')
+        assertFalse directoryService.modify(person)
+        person.sn = 'Evans-Peters'
+        assertTrue directoryService.modify(person)
+        assertFalse person.isDirty()
+        assertEquals 'Evans-Peters', directoryService.getPerson('2').sn
+    }
+
+    /**
      * Test save() with no mods. Should not throw an exception.
      */
     void testSaveWithNoMods() {
@@ -826,6 +838,21 @@ class DirectoryServiceTests extends GroovyTestCase {
         assertTrue ldif.contains("dn: ${person.dn}")
         assertTrue ldif.contains('changetype: modify')
         assertTrue ldif.contains('sn: Evans-Peters')
+    }
+
+    /**
+     * modify() passes the change record's details on, as save() does.
+     */
+    void testModifyWritesChangeRecord() {
+        def person = directoryService.getPerson('2')
+        person.sn = 'Evans-Peters'
+        assertTrue directoryService.modify(person,
+            [reason: 'Name change from HR', modifier: 'hr-sync'])
+
+        def records = directoryService.changesFor(person.dn)
+        assertEquals 1, records.size()
+        assertEquals 'Name change from HR', records[0].ciModifyReason
+        assertEquals 'hr-sync', records[0].ciModifiersName
     }
 
     /**
@@ -1103,4 +1130,320 @@ class DirectoryServiceTests extends GroovyTestCase {
         assertEquals 0, ds.purgeChangeRecords()
     }
 
+    /*
+     * Add, delete, rename and move.
+     */
+
+    def groupMemberDN = 'uid=6,ou=people,dc=someu,dc=edu'
+
+    private DirectoryServiceEntry newPerson(String uid) {
+        return new DirectoryServiceEntry([
+            uid: uid, sn: 'Nguyen', givenName: 'Ana', cn: ['Nguyen, Ana', 'Ana Nguyen']
+        ], 'person', directoryService)
+    }
+
+    /**
+     * save() adds a new entry, records the add, and afterwards treats the
+     * entry like any other, so the next save is a modify.
+     */
+    void testSaveAddsNewEntry() {
+        def person = newPerson('9001')
+        assertTrue person.isNew()
+        assertTrue directoryService.save(person, [reason: 'New hire', modifier: 'hr-sync'])
+        assertFalse person.isNew()
+        assertFalse person.isDirty()
+
+        def added = directoryService.getPerson('9001')
+        assertNotNull added
+        assertEquals 'Nguyen', added.sn
+        assertEquals 2, added.cnValues().size()
+
+        def records = directoryService.changesFor(person.dn)
+        assertEquals 1, records.size()
+        assertEquals 'add', records[0].ciChangeType
+        assertEquals 'New hire', records[0].ciModifyReason
+        def ldif = new String(records[0].entry.getAttributeValueBytes('ciChanges'), 'UTF-8')
+        assertTrue ldif.contains('changetype: add')
+        assertTrue ldif.contains('sn: Nguyen')
+
+        person.displayName = 'Ana Nguyen'
+        assertTrue directoryService.save(person)
+        assertEquals 'Ana Nguyen', directoryService.getPerson('9001').displayName
+        assertEquals(['add', 'modify'], directoryService.changesFor(person.dn)*.ciChangeType)
+    }
+
+    /**
+     * Edits made to a new entry before its first save are part of the add.
+     */
+    void testSaveNewEntryIncludesEditsMadeBeforeSaving() {
+        def person = newPerson('9002')
+        person.mail = 'ana.nguyen@someu.edu'
+        assertTrue directoryService.save(person)
+        assertEquals 'ana.nguyen@someu.edu', directoryService.getPerson('9002').mail
+    }
+
+    /**
+     * Adding an entry that already exists fails, says why, and leaves the
+     * entry new.
+     */
+    void testAddingAnExistingEntryFails() {
+        def person = newPerson('2')
+        assertFalse directoryService.save(person)
+        assertNotNull person.errors['save']
+        assertTrue person.isNew()
+        assertEquals 'Evans', directoryService.getPerson('2').sn
+        assertTrue directoryService.changesFor(person.dn).isEmpty()
+    }
+
+    /**
+     * Adding a group records a change for each of its members.
+     */
+    void testAddingAGroupRecordsItsMembers() {
+        def group = new DirectoryServiceEntry([
+            cn: 'new group', objectClass: ['top', 'groupOfNames'], member: [groupMemberDN]
+        ], 'group', directoryService)
+        assertTrue directoryService.save(group, [reason: 'New team'])
+
+        def records = directoryService.changesFor(groupMemberDN)
+        assertEquals 1, records.size()
+        assertEquals 'add', records[0].ciChangeType
+        assertEquals group.dn, records[0].ciChangeTarget
+    }
+
+    /**
+     * delete() removes the entry, records the delete, and leaves the object
+     * new, so saving it adds it back.
+     */
+    void testDelete() {
+        def person = directoryService.getPerson('2')
+        def dn = person.dn
+        assertTrue directoryService.delete(person, [reason: 'Duplicate record'])
+        assertNull directoryService.getPerson('2')
+        assertTrue person.isNew()
+
+        def records = directoryService.changesFor(dn)
+        assertEquals 1, records.size()
+        assertEquals 'delete', records[0].ciChangeType
+        assertEquals 'Duplicate record', records[0].ciModifyReason
+        def ldif = new String(records[0].entry.getAttributeValueBytes('ciChanges'), 'UTF-8')
+        assertTrue ldif.contains('changetype: delete')
+    }
+
+    /**
+     * A deleted entry can be saved again to add it back.
+     */
+    void testSaveAfterDeleteAddsTheEntryBack() {
+        def group = directoryService.getGroup('some group')
+        assertTrue directoryService.delete(group)
+        assertNull directoryService.getGroup('some group')
+
+        assertTrue directoryService.save(group, [reason: 'Deleted by mistake'])
+        assertFalse group.isNew()
+        def restored = directoryService.getGroup('some group')
+        assertNotNull restored
+        assertTrue((restored.memberValues() as List).contains(groupMemberDN))
+        assertEquals(['delete', 'add'], directoryService.changesFor(group.dn)*.ciChangeType)
+    }
+
+    /**
+     * Deleting a group records a change for each of its members, so a person
+     * who lost access when a group was deleted can find out why.
+     */
+    void testDeletingAGroupRecordsItsMembers() {
+        def group = directoryService.getGroup('some group')
+        assertTrue directoryService.delete(group, [reason: 'Team disbanded'])
+
+        def records = directoryService.changesFor(groupMemberDN)
+        assertEquals 1, records.size()
+        assertEquals 'delete', records[0].ciChangeType
+        assertEquals group.dn, records[0].ciChangeTarget
+        assertEquals 'Team disbanded', records[0].ciModifyReason
+    }
+
+    /**
+     * Deleting an entry that is no longer in the directory fails and says why.
+     */
+    void testDeletingAMissingEntryFails() {
+        def person = directoryService.getPerson('2')
+        directoryService.connection(peopleBaseDN)?.delete(person.dn)
+        assertFalse directoryService.delete(person)
+        assertNotNull person.errors['delete']
+        assertTrue directoryService.changesFor(person.dn).isEmpty()
+    }
+
+    /**
+     * A new entry cannot be deleted, as it is not in the directory.
+     */
+    void testDeletingANewEntryFails() {
+        def person = newPerson('9003')
+        assertFalse directoryService.delete(person)
+        assertNotNull person.errors['delete']
+    }
+
+    /**
+     * rename() changes the RDN, updates the object to match, and records the
+     * rename under both the old and the new DN.
+     */
+    void testRename() {
+        def person = directoryService.getPerson('2')
+        def oldDN = person.dn
+        def newDN = 'uid=2b,ou=people,dc=someu,dc=edu'
+        assertTrue directoryService.rename(person, 'uid=2b', [reason: 'ID correction'])
+
+        assertEquals newDN, person.dn
+        assertEquals(['2b'], person.uidValues() as List)
+        assertFalse person.isDirty()
+        assertNull directoryService.getPerson('2')
+        def renamed = directoryService.getPerson('2b')
+        assertEquals 'Evans', renamed.sn
+        assertEquals(['2b'], renamed.uidValues() as List)
+
+        def records = directoryService.changesFor(oldDN)
+        assertEquals 1, records.size()
+        assertEquals 'modrdn', records[0].ciChangeType
+        assertEquals oldDN, records[0].ciChangeTarget
+        assertEquals 'ID correction', records[0].ciModifyReason
+        def ldif = new String(records[0].entry.getAttributeValueBytes('ciChanges'), 'UTF-8')
+        assertTrue ldif.contains('changetype: moddn')
+        assertTrue ldif.contains('newrdn: uid=2b')
+        assertEquals 1, directoryService.changesFor(newDN).size()
+
+        // The renamed object saves to its new DN.
+        person.displayName = 'Sally E.'
+        assertTrue directoryService.save(person)
+        assertEquals 'Sally E.', directoryService.getPerson('2b').displayName
+    }
+
+    /**
+     * An entry with unsaved changes cannot be renamed or moved.
+     */
+    void testRenameWithUnsavedChangesFails() {
+        def person = directoryService.getPerson('2')
+        person.sn = 'Unsaved'
+        assertFalse directoryService.rename(person, 'uid=2b')
+        assertNotNull person.errors['rename']
+        assertNotNull directoryService.getPerson('2')
+        assertFalse directoryService.move(person, 'ou=groups,dc=someu,dc=edu')
+        assertNotNull person.errors['move']
+    }
+
+    /**
+     * Renaming to the DN the entry already has does nothing.
+     */
+    void testRenameToTheSameDNDoesNothing() {
+        def person = directoryService.getPerson('2')
+        assertFalse directoryService.rename(person, 'uid=2')
+        assertTrue person.errors.isEmpty()
+        assertTrue directoryService.changesFor(person.dn).isEmpty()
+    }
+
+    /**
+     * A rename to a DN that is taken fails and leaves the object as it was.
+     */
+    void testRenameToAnExistingDNFails() {
+        def person = directoryService.getPerson('2')
+        assertFalse directoryService.rename(person, 'uid=6')
+        assertNotNull person.errors['rename']
+        assertEquals 'uid=2,ou=people,dc=someu,dc=edu', person.dn
+    }
+
+    /**
+     * A DirectoryService with a 'former' branch (in the same source as people)
+     * for testing moves.
+     */
+    private DirectoryService serviceWithFormerBranch() {
+        def ds = new DirectoryService(dsConfigFile, false)
+        ds.config.directoryservice.dit['ou=former,dc=someu,dc=edu'] = [
+            singular: 'formerPerson', plural: 'formerPeople',
+            rdnAttribute: 'uid', source: 'directory'
+        ]
+        ds.connection(peopleBaseDN).add('dn: ou=former,dc=someu,dc=edu',
+            'objectClass: top', 'objectClass: organizationalUnit', 'ou: former')
+        return ds
+    }
+
+    /**
+     * move() changes the parent, and the object then belongs to the new branch.
+     */
+    void testMove() {
+        def ds = serviceWithFormerBranch()
+        def person = ds.getPerson('2')
+        def oldDN = person.dn
+        assertTrue ds.move(person, 'ou=former,dc=someu,dc=edu', [reason: 'Terminated'])
+
+        assertEquals 'uid=2,ou=former,dc=someu,dc=edu', person.dn
+        assertEquals 'ou=former,dc=someu,dc=edu', person.baseDN
+        assertEquals(['2'], person.uidValues() as List)
+        assertNull ds.getPerson('2')
+        assertEquals 'Evans', ds.findFormerPersonWhere(uid: '2').sn
+
+        def records = ds.changesFor(oldDN)
+        assertEquals 1, records.size()
+        assertEquals 'modrdn', records[0].ciChangeType
+        def ldif = new String(records[0].entry.getAttributeValueBytes('ciChanges'), 'UTF-8')
+        assertTrue ldif.contains('newsuperior: ou=former,dc=someu,dc=edu')
+
+        person.displayName = 'Former Sally'
+        assertTrue ds.save(person)
+        assertEquals 'Former Sally', ds.findFormerPersonWhere(uid: '2').displayName
+    }
+
+    /**
+     * An entry cannot be moved to a branch in another source (directory).
+     */
+    void testMoveToAnotherSourceFails() {
+        def person = directoryService.getPerson('2')
+        assertFalse directoryService.move(person, accountsBaseDN)
+        assertTrue person.errors['move'].contains("source 'ad'")
+        assertEquals 'uid=2,ou=people,dc=someu,dc=edu', person.dn
+    }
+
+    /**
+     * An entry cannot be moved outside the configured dit branches.
+     */
+    void testMoveOutsideTheDITFails() {
+        def person = directoryService.getPerson('2')
+        assertFalse directoryService.move(person, 'ou=elsewhere,dc=example,dc=com')
+        assertNotNull person.errors['move']
+    }
+
+    /**
+     * skipChangeRecord: true writes no change record for that one change,
+     * on save (add and modify), delete, rename and move; the next change
+     * without it is recorded as usual.
+     */
+    void testSkipChangeRecord() {
+        def skip = [skipChangeRecord: true]
+        def ds = serviceWithFormerBranch()
+
+        def person = new DirectoryServiceEntry([
+            uid: '9004', sn: 'Nguyen', cn: 'Ana Nguyen'
+        ], 'person', ds)
+        assertTrue ds.save(person, skip)
+        person.displayName = 'Ana Nguyen'
+        assertTrue ds.save(person, skip)
+        assertTrue ds.rename(person, 'uid=9005', skip)
+        assertTrue ds.move(person, 'ou=former,dc=someu,dc=edu', skip)
+        assertTrue ds.changesFor('uid=9004,ou=people,dc=someu,dc=edu').isEmpty()
+        assertTrue ds.changesFor('uid=9005,ou=people,dc=someu,dc=edu').isEmpty()
+        assertTrue ds.changesFor(person.dn).isEmpty()
+
+        person.displayName = 'A. Nguyen'
+        assertTrue ds.save(person, [reason: 'Recorded again'])
+        assertEquals(['modify'], ds.changesFor(person.dn)*.ciChangeType)
+
+        assertTrue ds.delete(person, skip)
+        assertEquals(['modify'], ds.changesFor(person.dn)*.ciChangeType)
+    }
+
+    /**
+     * skipChangeRecord only turns recording off: false, or any other value,
+     * leaves recording as configured.
+     */
+    void testSkipChangeRecordFalseStillRecords() {
+        def person = directoryService.getPerson('2')
+        person.sn = 'Evans-Peters'
+        assertTrue directoryService.save(person, [skipChangeRecord: false])
+        assertEquals 1, directoryService.changesFor(person.dn).size()
+    }
 }

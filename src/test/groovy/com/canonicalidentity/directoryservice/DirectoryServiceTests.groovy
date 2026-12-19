@@ -665,7 +665,7 @@ class DirectoryServiceTests extends GroovyTestCase {
     }
 
     /**
-     * modify() is deprecated, but existing code still calls it.
+     * modify() is save() under its LDAP name.
      */
     void testModifyIsAnotherNameForSave() {
         def person = directoryService.getPerson('2')

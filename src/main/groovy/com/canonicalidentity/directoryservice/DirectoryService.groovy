@@ -494,14 +494,13 @@ class DirectoryService {
     }
 
     /**
-     * Another name for {@link #save(DirectoryServiceEntry, Map)}, kept for
-     * existing code. Like it, this adds an entry that is new.
+     * Saves the passed in DirectoryServiceEntry, under the name LDAP gives the
+     * operation. The same as {@link #save(DirectoryServiceEntry, Map)}, so this
+     * too adds an entry that is new.
      *
      * @param entry         The DirectoryServiceEntry to save.
      * @return {@code true} on success, {@code false} otherwise.
-     * @deprecated Use {@link #save(DirectoryServiceEntry, Map)}.
      */
-    @Deprecated
     def modify(DirectoryServiceEntry entry) {
         return save(entry)
     }

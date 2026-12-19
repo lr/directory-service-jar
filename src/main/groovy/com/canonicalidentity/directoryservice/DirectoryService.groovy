@@ -33,6 +33,7 @@ import java.util.logging.Logger
 
 import com.unboundid.asn1.ASN1OctetString
 import com.unboundid.ldap.sdk.DN
+import com.unboundid.ldap.sdk.DeleteRequest
 import com.unboundid.ldap.sdk.Entry
 import com.unboundid.ldap.sdk.FailoverServerSet
 import com.unboundid.ldap.sdk.Filter as LDAPFilter
@@ -54,6 +55,7 @@ import com.unboundid.ldap.sdk.SimpleBindRequest
 import com.unboundid.ldap.sdk.controls.ServerSideSortRequestControl
 import com.unboundid.ldap.sdk.controls.SimplePagedResultsControl
 import com.unboundid.ldap.sdk.controls.SortKey
+import com.unboundid.ldap.sdk.controls.SubtreeDeleteRequestControl
 import com.unboundid.ldif.LDIFAddChangeRecord
 import com.unboundid.ldif.LDIFChangeRecord
 import com.unboundid.ldif.LDIFDeleteChangeRecord
@@ -574,9 +576,8 @@ class DirectoryService {
     }
 
     /**
-     * Deletes the passed in entry from the directory. This deletes one entry:
-     * it does not send the tree delete control (1.2.840.113556.1.4.805), so the
-     * directory refuses an entry that has entries below it.
+     * Deletes the passed in entry from the directory. The directory refuses an
+     * entry that has entries below it, unless {@code deleteTree} is true.
      *
      * Afterwards the object keeps its attributes and is new again
      * ({@code entry.isNew()}), so saving it would add it back.
@@ -586,14 +587,25 @@ class DirectoryService {
      * values of the entry's subject attributes, so deleting a group records a
      * change for each of its members.
      *
+     * With {@code deleteTree}, the entry and everything below it are deleted
+     * in one request, with the tree delete control (1.2.840.113556.1.4.805),
+     * which the directory has to support and the bind user has to be allowed
+     * to use. <b>This writes no change records</b>, not even for the passed in
+     * entry, because the directory does not say what it deleted. To have them,
+     * delete the entries one at a time, from the bottom up.
+     *
      * @param entry         The DirectoryServiceEntry to delete.
      * @param changeInfo    Optional {@code reason} and {@code modifier} for the
      *                      change record, or {@code skipChangeRecord: true}
-     *                      to write none.
+     *                      to write none. Not used with {@code deleteTree}.
+     * @param deleteTree    Whether to delete everything below the entry too.
+     *                      Default {@code false}.
      * @return {@code true} on success, {@code false} otherwise, in which case
      * {@code entry.errors['delete']} says why.
      */
-    boolean delete(DirectoryServiceEntry entry, Map changeInfo=[:]) {
+    boolean delete(DirectoryServiceEntry entry, Map changeInfo=[:],
+        boolean deleteTree=false) {
+
         if (!entry) {
             return false
         }
@@ -604,15 +616,25 @@ class DirectoryService {
         String dn = entry.dn
         // What was in the directory, not any unsaved changes to the object.
         Entry deletedEntry = entry.searchResultEntry.duplicate()
-        boolean deleted = writeEntry(entry, 'delete') { conn ->
-            conn.delete(dn)
+        DeleteRequest request = new DeleteRequest(dn)
+        if (deleteTree) {
+            request.addControl(new SubtreeDeleteRequestControl())
         }
-        if (deleted) {
-            entry.markDeleted()
+        boolean deleted = writeEntry(entry, 'delete') { conn ->
+            conn.delete(request)
+        }
+        if (!deleted) {
+            return false
+        }
+        entry.markDeleted()
+        if (deleteTree) {
+            log.info "Deleted ${dn} and everything below it, with no change records."
+        }
+        else {
             writeChangeRecord('delete', dn, new LDIFDeleteChangeRecord(dn),
                 attributeValues(deletedEntry), [], entry, changeInfo)
         }
-        return deleted
+        return true
     }
 
     /**

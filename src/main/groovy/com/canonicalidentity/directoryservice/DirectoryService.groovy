@@ -32,10 +32,13 @@ import java.util.logging.Level
 import java.util.logging.Logger
 
 import com.unboundid.asn1.ASN1OctetString
+import com.unboundid.ldap.sdk.BindRequest
 import com.unboundid.ldap.sdk.DN
 import com.unboundid.ldap.sdk.DeleteRequest
 import com.unboundid.ldap.sdk.Entry
 import com.unboundid.ldap.sdk.FailoverServerSet
+import com.unboundid.ldap.sdk.GSSAPIBindRequest
+import com.unboundid.ldap.sdk.GSSAPIBindRequestProperties
 import com.unboundid.ldap.sdk.Filter as LDAPFilter
 import com.unboundid.ldap.sdk.LDAPConnection
 import com.unboundid.ldap.sdk.LDAPConnectionOptions
@@ -47,6 +50,7 @@ import com.unboundid.ldap.sdk.ModificationType
 import com.unboundid.ldap.sdk.RDN
 import com.unboundid.ldap.sdk.ResultCode
 import com.unboundid.ldap.sdk.RoundRobinServerSet
+import com.unboundid.ldap.sdk.SASLQualityOfProtection
 import com.unboundid.ldap.sdk.SearchRequest
 import com.unboundid.ldap.sdk.SearchResult
 import com.unboundid.ldap.sdk.SearchResultEntry
@@ -200,6 +204,46 @@ class DirectoryService {
         if (preventConfigMods) {
             this.preventConfigMods()
         }
+        applyKrb5Conf()
+    }
+
+    /**
+     * Points Java's Kerberos at the krb5.conf named by the Kerberos sources
+     * ({@code kerberos.krb5Conf}), if any, by setting the
+     * {@code java.security.krb5.conf} system property. Java reads krb5.conf
+     * once per JVM, so this applies to every Kerberos user in the JVM, not
+     * just this DirectoryService, and must happen before the first Kerberos
+     * bind. Called by the constructor.
+     *
+     * Sources may each name the file, but must agree: one krb5.conf can
+     * describe several realms, and Java can only use one.
+     *
+     * @throws IllegalStateException if Kerberos sources name different files.
+     */
+    void applyKrb5Conf() {
+        Map<String, String> named = [:]
+        directoryServiceConfig.sources.each { name, source ->
+            Map kerberos = setting(source as Map, 'kerberos', null) as Map
+            String path = setting(kerberos, 'krb5Conf', null)
+            if (path) {
+                named[name as String] = path
+            }
+        }
+        if ((named.values() as Set).size() > 1) {
+            throw new IllegalStateException("Kerberos sources name different krb5.conf " +
+                "files, but Java uses one per JVM (put every realm in one file): " +
+                named.collect { k, v -> "${k}: ${v}" }.join(', '))
+        }
+        String krb5Conf = named ? named.values().first() : null
+        if (!krb5Conf) {
+            return
+        }
+        String current = System.getProperty('java.security.krb5.conf')
+        if (current && current != krb5Conf) {
+            log.warning "java.security.krb5.conf was ${current}; replacing it with " +
+                "${krb5Conf}, which applies to the whole JVM."
+        }
+        System.setProperty('java.security.krb5.conf', krb5Conf)
     }
 
     /**
@@ -1235,13 +1279,16 @@ class DirectoryService {
             return serverSets[sourceName]
         }
         else {
-            def source = directoryServiceConfig.sources[sourceName]
+            Map source = directoryServiceConfig.sources[sourceName] as Map
+            // Defaults for the optional flags: passing a missing one (null) to
+            // a boolean parameter matches no method, and the call would end
+            // up in methodMissing.
             def serverSet = serverSetForSource(
-                source.address,
-                source.port,
-                source.useSSL,
-                source.trustSSLCert,
-                source.followReferrals
+                source.address as String,
+                source.port as String,
+                setting(source, 'useSSL', false) as boolean,
+                setting(source, 'trustSSLCert', false) as boolean,
+                setting(source, 'followReferrals', true) as boolean
             )
             serverSets[sourceName] = serverSet
             return serverSet
@@ -1312,10 +1359,10 @@ class DirectoryService {
      * Get a connection from the ServerSet that is associated with the passed
      * in base.
      *
-     * This method also performs the bind to the server using the bindDN and
-     * bindPassword associated with the source for provided base. If there
-     * is no bindDN in the source, then the connection is returned
-     * unauthenticated, i.e., it is an anonymous bind.
+     * This method also performs the bind to the server, with the source's
+     * Kerberos settings or its bindDN and bindPassword (see
+     * {@link #bindRequestForSource(String)}). If the source has neither, the
+     * connection is returned unauthenticated, i.e., it is an anonymous bind.
      *
      * @param base      The search base that will be used to look
      *                  up the source map, and then the corresponding serverSet
@@ -1328,29 +1375,156 @@ class DirectoryService {
         def source = directoryServiceConfig.sources[sourceName]
         if (source.useConnectionPool) {
             if (!conn[sourceName] || conn[sourceName]?.isClosed()) {
-                if (source.bindDN) {
-                    SimpleBindRequest bindRequest =
-                        new SimpleBindRequest(source.bindDN, source.bindPassword)
-                    conn[sourceName] = new LDAPConnectionPool(serverSet, bindRequest,
-                        source.initialConnections, source.maxConnections)
-                }
-                else {
-                    SimpleBindRequest bindRequest =
-                        new SimpleBindRequest()
-                    conn[sourceName] = new LDAPConnectionPool(serverSet, bindRequest,
-                        source.initialConnections, source.maxConnections)
-                }
+                // The pool binds each new connection with this request, and
+                // rebinds with it when a connection is reestablished.
+                conn[sourceName] = new LDAPConnectionPool(serverSet,
+                    bindRequestForSource(sourceName as String) ?: new SimpleBindRequest(),
+                    source.initialConnections, source.maxConnections)
             }
             return conn[sourceName]
         }
         else {
+            BindRequest bindRequest = bindRequestForSource(sourceName as String)
             def localConn = serverSet?.getConnection()
-            // If there is a bindDN, then bind, otherwise, treat as
-            // anonymous.
-            if (source.bindDN) {
-                localConn?.bind(source.bindDN, source.bindPassword)
+            // Without credentials, the connection stays anonymous.
+            if (bindRequest) {
+                localConn?.bind(bindRequest)
             }
             return localConn
+        }
+    }
+
+    /**
+     * The bind request for a source, or null for an anonymous source.
+     *
+     * A source with a {@code kerberos} map binds with Kerberos (SASL GSSAPI);
+     * one with a {@code bindDN} binds with that DN and {@code bindPassword}:
+     * <pre>
+     *   directoryservice.sources = [
+     *       'ad':[
+     *           address: 'dc1.corp.example.com,dc2.corp.example.com',
+     *           port: '389,389',
+     *           useSSL: false,
+     *           kerberos: [
+     *               principal: 'svc-idms@CORP.EXAMPLE.COM',   // required
+     *               keytab: '/etc/idms/svc-idms.keytab',      // or password:, or useTicketCache: true
+     *               qop: ['auth-conf'],                       // the default
+     *               serverName: 'dc1.corp.example.com',       // optional, see below
+     *               krb5Conf: '/etc/idms/krb5.conf'           // optional, JVM-wide
+     *           ]
+     *       ]
+     *   ]
+     * </pre>
+     *
+     * Kerberos settings:
+     * <ul>
+     *   <li>{@code principal}: who to bind as, e.g. {@code user@REALM}. Required.</li>
+     *   <li>One source of credentials: {@code password}; {@code keytab} (a path);
+     *       or {@code useTicketCache: true}, optionally with {@code ticketCache}
+     *       (a path), to use a ticket from kinit. A password or keytab is used
+     *       on its own unless {@code useTicketCache} is also true.</li>
+     *   <li>{@code qop}: the protection the session may use, as a list or a
+     *       comma-separated string of {@code auth-conf} (encrypted),
+     *       {@code auth-int} (signed) and {@code auth} (authentication only).
+     *       Default {@code auth-conf}, so traffic is encrypted even without SSL.</li>
+     *   <li>{@code serverName}: the server name to ask for a ticket for, when it
+     *       differs from the address connected to, e.g. through a tunnel or by
+     *       IP address. The ticket is for {@code ldap/<serverName>}.</li>
+     *   <li>{@code servicePrincipalProtocol}: the service part of that
+     *       principal. Default {@code ldap}.</li>
+     *   <li>{@code debug}: true logs the Kerberos exchange (to standard out).</li>
+     * </ul>
+     *
+     * The realm and KDC come from krb5.conf, which Java reads once for the
+     * whole JVM: set {@code krb5Conf} to choose the file. Every Kerberos source
+     * that sets it must name the same file (see {@link #applyKrb5Conf()}).
+     *
+     * @param sourceName    The name of the source.
+     * @return The bind request, or null if the source has no credentials.
+     * @throws LDAPException with {@code PARAM_ERROR} if the Kerberos settings
+     * are incomplete or invalid.
+     */
+    BindRequest bindRequestForSource(String sourceName) throws LDAPException {
+        Map source = directoryServiceConfig.sources[sourceName] as Map
+        Map kerberos = setting(source, 'kerberos', null) as Map
+        if (kerberos) {
+            return gssapiBindRequest(sourceName, source, kerberos)
+        }
+        if (source?.bindDN) {
+            return new SimpleBindRequest(source.bindDN as String, source.bindPassword as String)
+        }
+        return null
+    }
+
+    /** A Kerberos bind request from a source's kerberos settings. See bindRequestForSource(). */
+    private GSSAPIBindRequest gssapiBindRequest(String sourceName, Map source, Map kerberos) {
+        String principal = setting(kerberos, 'principal', null)
+        if (!principal) {
+            throw new LDAPException(ResultCode.PARAM_ERROR,
+                "Source '${sourceName}' has kerberos settings but no principal.")
+        }
+        String password = setting(kerberos, 'password', null)
+        String keytab = setting(kerberos, 'keytab', null)
+        String ticketCache = setting(kerberos, 'ticketCache', null)
+        boolean useTicketCache = setting(kerberos, 'useTicketCache', ticketCache != null) as boolean
+        if (!password && !keytab && !useTicketCache) {
+            throw new LDAPException(ResultCode.PARAM_ERROR,
+                "Source '${sourceName}' needs a kerberos password, keytab, or useTicketCache: true.")
+        }
+        if (source.bindDN) {
+            warnOnce("Source '${sourceName}' has both kerberos settings and a bindDN; " +
+                "it binds with Kerberos, and the bindDN is ignored.")
+        }
+
+        def qopSetting = setting(kerberos, 'qop', ['auth-conf'])
+        List<String> qopNames = (qopSetting instanceof String ?
+            (qopSetting as String).split(',') as List : qopSetting as List)*.toString()*.trim()
+        List<SASLQualityOfProtection> qop = qopNames.collect { String name ->
+            SASLQualityOfProtection value = SASLQualityOfProtection.forName(name)
+            if (!value) {
+                throw new LDAPException(ResultCode.PARAM_ERROR,
+                    "Source '${sourceName}' has an unknown kerberos qop '${name}' " +
+                    "(expected auth-conf, auth-int or auth).")
+            }
+            value
+        }
+        if (!qop.contains(SASLQualityOfProtection.AUTH_CONF) &&
+            !setting(source, 'useSSL', false)) {
+            warnOnce("Source '${sourceName}' allows no Kerberos encryption (qop auth-conf) " +
+                "and does not use SSL, so its traffic is not encrypted.")
+        }
+
+        // The cast picks the String constructor when there is no password (a
+        // keytab or ticket cache); a bare null matches the byte[] one too.
+        GSSAPIBindRequestProperties props = new GSSAPIBindRequestProperties(principal, (String) password)
+        if (keytab) {
+            props.useKeyTab = true
+            props.keyTabPath = keytab
+        }
+        // UnboundID uses the ticket cache by default; only use it when asked, so
+        // a server process never picks up whoever last ran kinit.
+        props.useTicketCache = useTicketCache
+        if (ticketCache) {
+            props.ticketCachePath = ticketCache
+        }
+        props.requireCachedCredentials = useTicketCache && !password && !keytab
+        props.allowedQoP = qop
+        String serverName = setting(kerberos, 'serverName', null)
+        if (serverName) {
+            props.SASLClientServerName = serverName
+        }
+        String protocol = setting(kerberos, 'servicePrincipalProtocol', null)
+        if (protocol) {
+            props.servicePrincipalProtocol = protocol
+        }
+        props.enableGSSAPIDebugging = setting(kerberos, 'debug', false) as boolean
+        return new GSSAPIBindRequest(props)
+    }
+
+    /** Logs a warning the first time it is given. */
+    private void warnOnce(String message) {
+        if (warned.add(message)) {
+            log.warning message
         }
     }
 

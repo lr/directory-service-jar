@@ -1488,4 +1488,20 @@ class DirectoryServiceTests extends GroovyTestCase {
         assertTrue directoryService.save(person, [skipChangeRecord: false])
         assertEquals 1, directoryService.changesFor(person.dn).size()
     }
+
+    /**
+     * useSSL, trustSSLCert and followReferrals are optional: a source that
+     * leaves them out connects with their defaults (no SSL, follow referrals).
+     */
+    void testSourceWithoutOptionalFlags() {
+        def ds = new DirectoryService(dsConfigFile, false)
+        ds.config.directoryservice.sources['minimal'] = [
+            address: 'localhost', port: '33389',
+            bindDN: 'cn=Directory Manager', bindPassword: 'password'
+        ]
+        ds.config.directoryservice.dit['ou=people,dc=someu,dc=edu'] = [
+            singular: 'person', plural: 'people', rdnAttribute: 'uid', source: 'minimal'
+        ]
+        assertEquals 'Evans', ds.getPerson('2').sn
+    }
 }

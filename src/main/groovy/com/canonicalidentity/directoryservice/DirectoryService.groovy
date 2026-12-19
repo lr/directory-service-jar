@@ -499,10 +499,12 @@ class DirectoryService {
      * too adds an entry that is new.
      *
      * @param entry         The DirectoryServiceEntry to save.
+     * @param changeInfo    Optional details for the change record, as for
+     *                      {@code save()}.
      * @return {@code true} on success, {@code false} otherwise.
      */
-    def modify(DirectoryServiceEntry entry) {
-        return save(entry)
+    def modify(DirectoryServiceEntry entry, Map changeInfo=[:]) {
+        return save(entry, changeInfo)
     }
 
     /**

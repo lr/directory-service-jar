@@ -841,6 +841,21 @@ class DirectoryServiceTests extends GroovyTestCase {
     }
 
     /**
+     * modify() passes the change record's details on, as save() does.
+     */
+    void testModifyWritesChangeRecord() {
+        def person = directoryService.getPerson('2')
+        person.sn = 'Evans-Peters'
+        assertTrue directoryService.modify(person,
+            [reason: 'Name change from HR', modifier: 'hr-sync'])
+
+        def records = directoryService.changesFor(person.dn)
+        assertEquals 1, records.size()
+        assertEquals 'Name change from HR', records[0].ciModifyReason
+        assertEquals 'hr-sync', records[0].ciModifiersName
+    }
+
+    /**
      * Without a modifier, the change record uses the changelog source's bind DN.
      */
     void testChangeRecordDefaultsModifierToBindDN() {

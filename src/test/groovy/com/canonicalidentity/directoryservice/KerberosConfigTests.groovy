@@ -19,10 +19,14 @@ class KerberosConfigTests extends GroovyTestCase {
 
     def ds = new DirectoryService('conf/Config.groovy', false)
 
-    private void kerberosSource(Map kerberos, Map extra=[:]) {
+    /**
+     * Adds a source named "kerberized" with the given kerberos map.
+     * otherSettings go beside that map, e.g. a bindDN.
+     */
+    private void kerberosSource(Map kerberos, Map otherSettings=[:]) {
         ds.config.directoryservice.sources['kerberized'] = [
             address: 'dc1.corp.example.com', port: '389', useSSL: false, kerberos: kerberos
-        ] + extra
+        ] + otherSettings
     }
 
     /**

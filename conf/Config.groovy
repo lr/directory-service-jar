@@ -133,9 +133,6 @@ directoryservice.dit = [
         rdnAttribute: 'cn',
         source: 'directory',
         objectClass: ['top', 'ciChangeRecord'],
-        retentionDays: 395,
-        purgeEvery: 100,
-        purgeBatch: 50,
         subjectAttributes: ['member', 'uniqueMember']
     ]
 ]

@@ -918,31 +918,51 @@ class DirectoryServiceTests extends GroovyTestCase {
     }
 
     /**
-     * purgeChangeRecords() deletes records older than the retention period
-     * and keeps recent ones.
+     * With expireAfterDays, records carry their lifetime, so that AD removes
+     * them itself. They are found like any other.
      */
-    void testPurgeChangeRecords() {
+    void testExpiringChangeRecords() {
+        def ds = expiringChangesService(90)
+        def person = ds.getPerson('2')
+        person.sn = 'Expiring'
+        assertTrue ds.save(person)
+
+        def records = ds.changesFor(person.dn)
+        assertEquals 1, records.size()
+        assertEquals(['top', 'ciChangeRecord', 'dynamicObject'] as Set,
+            records[0].entry.getAttributeValues('objectClass') as Set)
+        assertEquals '7776000', records[0].entry.getAttributeValue('entryTTL')
+    }
+
+    /**
+     * Without it, records are ordinary entries.
+     */
+    void testChangeRecordsDoNotExpireByDefault() {
         def person = directoryService.getPerson('2')
-        person.sn = 'Recent'
-        directoryService.save(person)
+        person.sn = 'Kept'
+        assertTrue directoryService.save(person)
 
-        // An old record, written directly with a change time two years ago.
-        def oldTime = '20241123000000.0Z'
-        directoryService.connection('ou=changelog,dc=someu,dc=edu').add(
-            "dn: cn=${oldTime}-old,ou=changelog,dc=someu,dc=edu",
-            'objectClass: top',
-            'objectClass: ciChangeRecord',
-            "cn: ${oldTime}-old",
-            "ciChangeTarget: ${person.dn}",
-            "ciChangeTime: ${oldTime}",
-            'ciChangeType: modify',
-            "ciChangeSubject: ${person.dn}")
-        assertEquals 2, directoryService.changesFor(person.dn).size()
+        def record = directoryService.changesFor(person.dn)[0]
+        assertEquals(['top', 'ciChangeRecord'] as Set, record.entry.getAttributeValues('objectClass') as Set)
+        assertNull record.entry.getAttribute('entryTTL')
+    }
 
-        assertEquals 1, directoryService.purgeChangeRecords()
-        def remaining = directoryService.changesFor(person.dn)
-        assertEquals 1, remaining.size()
-        assertTrue new String(remaining[0].entry.getAttributeValueBytes('ciChanges'), 'UTF-8').contains('sn: Recent')
+    /**
+     * expireAfterDays has to be a lifetime that AD accepts.
+     */
+    void testExpireAfterDaysLimits() {
+        [1, 365].each { expiringChangesService(it) }
+        [0, -1, 366, '90', true].each { days ->
+            def e = shouldFail(IllegalStateException) { expiringChangesService(days) }
+            assertTrue "$e", "$e".contains('ou=changelog,dc=someu,dc=edu') && "$e".contains('1 to 365')
+        }
+    }
+
+    private DirectoryService expiringChangesService(days) {
+        def ds = new DirectoryService(dsConfigFile, false)
+        ds.config.directoryservice.dit['ou=changelog,dc=someu,dc=edu'].expireAfterDays = days
+        ds.checkExpireAfterDays()
+        return ds
     }
 
     /**
@@ -1043,7 +1063,7 @@ class DirectoryServiceTests extends GroovyTestCase {
     }
 
     /**
-     * Change recording, searching and purging assume nothing about the ci
+     * Change recording and searching assume nothing about the ci
      * schema: they work with whatever the changes dit item configures.
      */
     void testChangeRecordsWithACustomSchema() {
@@ -1070,21 +1090,6 @@ class DirectoryServiceTests extends GroovyTestCase {
         assertEquals(['testChangeEntry', 'top'] as Set,
             record.entry.getAttributeValues('objectClass') as Set)
         record.entry.attributes.each { assertFalse it.name.startsWith('ci') }
-
-        // Purging uses the custom time attribute and object class too.
-        def oldTime = '20241123000000.0Z'
-        ds.connection('ou=altchanges,dc=someu,dc=edu').add(
-            "dn: testRecordId=${oldTime}-old,ou=altchanges,dc=someu,dc=edu",
-            'objectClass: top',
-            'objectClass: testChangeEntry',
-            "testRecordId: ${oldTime}-old",
-            "testTarget: ${group.dn}",
-            "testWhen: ${oldTime}",
-            'testKind: modify',
-            "testAffected: ${group.dn}")
-        assertEquals 2, ds.changesFor(group.dn).size()
-        assertEquals 1, ds.purgeChangeRecords()
-        assertEquals 1, ds.changesFor(group.dn).size()
     }
 
     /**
@@ -1141,7 +1146,6 @@ class DirectoryServiceTests extends GroovyTestCase {
         def ds = new DirectoryService(inMemServerConfigFile, false)
         assertFalse ds.recordChange('modify', 'uid=2,ou=people,dc=someu,dc=edu', [])
         assertTrue ds.changesFor('uid=2,ou=people,dc=someu,dc=edu').isEmpty()
-        assertEquals 0, ds.purgeChangeRecords()
     }
 
     /*

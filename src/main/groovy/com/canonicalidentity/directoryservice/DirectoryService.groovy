@@ -26,7 +26,6 @@ import java.security.GeneralSecurityException
 import java.text.SimpleDateFormat
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.logging.Level
 import java.util.logging.Logger
@@ -172,6 +171,9 @@ class DirectoryService {
      * schema. A changes dit item can override any of these. See recordChange().
      */
     static final List<String> DEFAULT_CHANGE_OBJECT_CLASS = ['top', 'ciChangeRecord']
+
+    /** The longest a dynamic object can live in Active Directory is a year. */
+    private static final int MAX_EXPIRE_DAYS = 365
     static final Map<String, String> DEFAULT_CHANGE_ATTRIBUTES = [
         target  : 'ciChangeTarget',
         time    : 'ciChangeTime',
@@ -182,9 +184,6 @@ class DirectoryService {
         modifier: 'ciModifiersName',
         reason  : 'ciModifyReason'
     ]
-
-    /* Changes recorded since each changelog was last purged, by base DN. */
-    private final Map<String, AtomicInteger> changesSincePurge = new ConcurrentHashMap<>()
 
     /* Configuration problems already warned about, so each is logged once. */
     private final Set<String> warned = ConcurrentHashMap.newKeySet()
@@ -205,6 +204,7 @@ class DirectoryService {
             this.preventConfigMods()
         }
         applyKrb5Conf()
+        checkExpireAfterDays()
     }
 
     /**
@@ -244,6 +244,23 @@ class DirectoryService {
                 "${krb5Conf}, which applies to the whole JVM."
         }
         System.setProperty('java.security.krb5.conf', krb5Conf)
+    }
+
+    /**
+     * Checks that every {@code expireAfterDays} is one Active Directory allows.
+     * Otherwise it would refuse every record, which only shows in the log.
+     * Called by the constructor.
+     *
+     * @throws IllegalStateException if one is not from 1 to 365.
+     */
+    private void checkExpireAfterDays() {
+        directoryServiceConfig.dit.each { base, settings ->
+            def days = setting(settings as Map, 'expireAfterDays', null)
+            if (days != null && !(days instanceof Integer && days >= 1 && days <= MAX_EXPIRE_DAYS)) {
+                throw new IllegalStateException(
+                    "expireAfterDays of ${base} must be from 1 to ${MAX_EXPIRE_DAYS}, not ${days}")
+            }
+        }
     }
 
     /**
@@ -864,7 +881,7 @@ class DirectoryService {
      *
      * Configuration: a source opts in with {@code trackChanges}, and names the
      * dit item (by its {@code singular} name) where its records go. That dit
-     * item says how records are named and shaped, and how long they are kept.
+     * item says how records are named and shaped.
      * Everything after {@code source} is optional; the values shown are the
      * defaults, which match the Canonical Identity ciChangeRecord schema:
      * <pre>
@@ -892,9 +909,7 @@ class DirectoryService {
      *               modifier: 'ciModifiersName',
      *               reason: 'ciModifyReason'
      *           ],
-     *           retentionDays: 395,  // records older than this are purged (0 = never)
-     *           purgeEvery: 100,     // purge after every N recorded changes
-     *           purgeBatch: 50,      // most records deleted per purge
+     *           expireAfterDays: 90, // Active Directory only, see below. Not set by default
      *           subjectAttributes: ['member', 'uniqueMember'] // values recorded as subjects
      *       ]
      *   ]
@@ -905,6 +920,12 @@ class DirectoryService {
      * attribute, and that part of the record is left out. {@code id} names the
      * identifier attribute both on the changed entry and on the record; add
      * {@code targetId} if the changed entry calls it something else.
+     *
+     * Records are kept until someone deletes them, which is not up to this
+     * class. With {@code expireAfterDays}, Active Directory does it: each
+     * record is created as a dynamic object, which AD removes after that many
+     * days (at most 365) without leaving a tombstone. A record keeps the
+     * lifetime it was created with.
      *
      * Several sources can share one changes dit item, so one search finds
      * changes made to any of them. Changes to entries in a changes branch are
@@ -979,6 +1000,12 @@ class DirectoryService {
                 new DN(changelog.base as String)))
             record.addAttribute('objectClass', changelog.objectClasses as String[])
             record.addAttribute(rdnAttribute, rdnValue)
+            def expireAfterDays = setting(settings, 'expireAfterDays', null)
+            if (expireAfterDays != null) {
+                // Only possible when an entry is created, not later.
+                record.addAttribute('objectClass', 'dynamicObject')
+                record.addAttribute('entryTTL', ((expireAfterDays as long) * 24L * 60L * 60L).toString())
+            }
             record.addAttribute(names.target as String, targetDN)
             record.addAttribute(names.time as String, changeTime(now))
             record.addAttribute(names.type as String, changeType)
@@ -1027,60 +1054,7 @@ class DirectoryService {
             return false
         }
 
-        int purgeEvery = setting(settings, 'purgeEvery', 100) as int
-        AtomicInteger count = changesSincePurge.computeIfAbsent(
-            (changelog.base as String).toLowerCase()) { new AtomicInteger(0) }
-        if (count.incrementAndGet() >= purgeEvery) {
-            count.set(0)
-            purgeChangelog(changelog)
-        }
         return true
-    }
-
-    /**
-     * Deletes expired change records from every changes branch that a source
-     * tracking changes uses: records older than the branch's
-     * {@code retentionDays} (default 395, about 13 months), at most
-     * {@code purgeBatch} (default 50) per branch per call. Called
-     * automatically every {@code purgeEvery} recorded changes, so no separate
-     * purge process is needed; it can also be called directly. Best-effort:
-     * failures are logged.
-     *
-     * @return The number of change records deleted.
-     */
-    int purgeChangeRecords() {
-        return changelogs().sum(0) { purgeChangelog(it) } as int
-    }
-
-    /** Purges one changes branch. See {@link #purgeChangeRecords()}. */
-    private int purgeChangelog(Map changelog) {
-        Map settings = changelog.settings as Map
-        int retentionDays = setting(settings, 'retentionDays', 395) as int
-        if (retentionDays <= 0) {
-            return 0
-        }
-
-        int deleted = 0
-        try {
-            Date cutoff = new Date(System.currentTimeMillis() -
-                retentionDays * 24L * 60L * 60L * 1000L)
-            String filter = LDAPFilter.createANDFilter(recordFilters(changelog) +
-                LDAPFilter.createLessOrEqualFilter(changelog.names.time as String,
-                    changeTime(cutoff))).toString()
-            def expired = searchUsingFilter(changelog.base as String, filter,
-                [scope: 'one', sizeLimit: setting(settings, 'purgeBatch', 50) as int],
-                changelog.rdnAttribute as String)
-            withConnection(changelog.base as String) { conn ->
-                expired.each {
-                    conn.delete(it.getDN())
-                    deleted++
-                }
-            }
-        }
-        catch (Exception e) {
-            log.warning "Could not purge change records in ${changelog.base}: ${e.message}"
-        }
-        return deleted
     }
 
     /**

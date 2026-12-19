@@ -293,7 +293,7 @@ Attributes in the list that the desired entry lacks (`initials` above) are remov
 
 Active Directory has no changelog. A source with `trackChanges: true` gets one: every successful `save()`, `delete()`, `rename()` and `move()` on it also writes a change record entry describing the change. This gives you a searchable history for troubleshooting, such as "why did this person lose access to these groups on 12/15?", without running a separate changelog process.
 
-The source names the `dit` item where its records go (by its `singular` name), so the changelog is just another branch of your DIT. That `dit` item also says how records are named (`rdnAttribute`) and shaped (`objectClass`, `changeAttributes`), and how long they are kept:
+The source names the `dit` item where its records go (by its `singular` name), so the changelog is just another branch of your DIT. That `dit` item also says how records are named (`rdnAttribute`) and shaped (`objectClass`, `changeAttributes`):
 
 ```groovy
 directoryservice.sources = [
@@ -321,15 +321,13 @@ directoryservice.dit = [
             modifier: 'ciModifiersName',
             reason: 'ciModifyReason'
         ],
-        retentionDays: 395,  // optional: records older than this are purged (0 = never)
-        purgeEvery: 100,     // optional: purge after every N recorded changes
-        purgeBatch: 50,      // optional: most records deleted per purge
+        expireAfterDays: 90, // optional: Active Directory removes them itself (see below)
         subjectAttributes: ['member', 'uniqueMember'] // optional: values recorded as subjects
     ]
 ]
 ```
 
-The values shown are the defaults, which match the `ciChangeRecord` class in the Canonical Identity schema (directory-service-tf). To use your own schema, set `objectClass` and only the `changeAttributes` names that differ. Set an optional name to `''` if your schema has no such attribute, and that part of the record is left out; without a `subject` attribute, `changesFor()` matches on the target DN instead. `id` names the identifier attribute on both the changed entry and the record; add `targetId` if the changed entry calls it something else.
+The values shown are the defaults (except `expireAfterDays`, which is not set), which match the `ciChangeRecord` class in the Canonical Identity schema (directory-service-tf). To use your own schema, set `objectClass` and only the `changeAttributes` names that differ. Set an optional name to `''` if your schema has no such attribute, and that part of the record is left out; without a `subject` attribute, `changesFor()` matches on the target DN instead. `id` names the identifier attribute on both the changed entry and the record; add `targetId` if the changed entry calls it something else.
 
 Several sources can share one changes `dit` item, so one search finds changes made to any of them, for example both your directory and a corporate forest your sync writes to. Sources without `trackChanges` are not recorded. If `trackChanges` is set but `changesDITItem` is missing or unknown, a warning is logged and nothing is recorded. Changes to the change records themselves are never recorded.
 
@@ -359,7 +357,15 @@ records.each { record ->
 
 `changesFor()` searches every changes branch in use. Since the changes branch is a `dit` item, its finders work too, e.g. `directoryService.findChangeRecordsWhere(ciChangeTarget: dn)`.
 
-Recording is best-effort: if a record cannot be written, the failure is logged and the save still succeeds. Expired records are purged a few at a time during saves (every `purgeEvery` recorded changes), or you can call `directoryService.purgeChangeRecords()` yourself.
+Recording is best-effort: if a record cannot be written, the failure is logged and the save still succeeds.
+
+Change records are kept until you delete them; this library never does. For most directories, delete old ones with a scheduled job that searches on the time attribute.
+
+In Active Directory, deleting is not enough. A deleted record stays as a deleted object and then a tombstone, by default for about another year, and where the number of objects is limited, such as AWS Managed Microsoft AD, it still counts. Set `expireAfterDays` (1 to 365) instead, and each record is created as a [dynamic object](https://learn.microsoft.com/en-us/windows/win32/ad/dynamic-objects), which AD removes by itself without a tombstone:
+
+- There is no way to get an expired record back.
+- A record keeps the lifetime it was created with. Changing the setting only affects new ones, and records from before you set it do not expire.
+- Leave it unset for other directories. They refuse such records, which is logged, and the change itself still succeeds.
 
 ### Add (Create)
 
